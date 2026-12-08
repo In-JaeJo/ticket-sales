@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { clock, request, SalesStatus, STATUS_LABEL, useEventSource } from './api';
+import { canBuy, canRetry, DoneResult, isAdmitted, orderResult, PASS_SECONDS, passSecondsLeft, peopleAhead } from './customerRules';
 
 /** 손님 화면 상태 (ARCHITECTURE.md 3장의 흐름) */
 type Phase =
@@ -7,9 +8,7 @@ type Phase =
   | { kind: 'waiting'; ticket: number; startPosition: number }
   | { kind: 'admitted'; until: number }
   | { kind: 'paying'; orderId: number }
-  | { kind: 'done'; result: 'completed' | 'cancelled' | 'soldOut' | 'duplicate' | 'noPass' | 'saleEnded' | 'busy' };
-
-const PASS_SECONDS = 180;
+  | { kind: 'done'; result: DoneResult };
 
 /** 브라우저 탭마다 다른 손님. 창을 두 개 띄우면 손님 두 명이다. */
 function newUserId() {
@@ -66,7 +65,7 @@ export default function Customer() {
 
   // 내 차례가 오면 입장
   useEffect(() => {
-    if (phase.kind === 'waiting' && cursor >= phase.ticket) {
+    if (phase.kind === 'waiting' && isAdmitted(phase.ticket, cursor)) {
       setPhase({ kind: 'admitted', until: Date.now() + PASS_SECONDS * 1000 });
     }
   }, [cursor, phase]);
@@ -116,11 +115,8 @@ export default function Customer() {
   async function buy() {
     const res = await request('POST', '/api/orders', { userId, body: { productId: 1 } });
     if (res.status === 200) return setPhase({ kind: 'paying', orderId: res.body.orderId });
-    const code = res.body?.code;
-    if (code === 'SOLD_OUT') return setPhase({ kind: 'done', result: 'soldOut' });
-    if (code === 'DUPLICATE') return setPhase({ kind: 'done', result: 'duplicate' });
-    if (code === 'NO_PASS') return setPhase({ kind: 'done', result: 'noPass' });
-    if (res.status === 503) return setPhase({ kind: 'done', result: 'busy' });
+    const result = orderResult(res.status, res.body?.code);
+    if (result) return setPhase({ kind: 'done', result });
     setMessage(res.body?.message ?? `주문 실패 (${res.status})`);
   }
 
@@ -169,7 +165,7 @@ export default function Customer() {
           </>
         );
       case 'waiting': {
-        const position = Math.max(0, phase.ticket - cursor);
+        const position = peopleAhead(phase.ticket, cursor);
         const progress = 1 - position / phase.startPosition;
         return (
           <>
@@ -187,13 +183,13 @@ export default function Customer() {
         );
       }
       case 'admitted': {
-        const left = Math.max(0, Math.round((phase.until - now) / 1000));
+        const left = passSecondsLeft(phase.until, now);
         return (
           <>
             <div className="title accent">입장했어요</div>
             <div className="hint">3분 안에 구매해 주세요</div>
             <div className="big">{Math.floor(left / 60)}:{String(left % 60).padStart(2, '0')}</div>
-            <button className="btn primary block" style={{ marginTop: 12 }} onClick={buy} disabled={left === 0}>
+            <button className="btn primary block" style={{ marginTop: 12 }} onClick={buy} disabled={!canBuy(left)}>
               구매하기
             </button>
           </>
@@ -212,7 +208,7 @@ export default function Customer() {
   }
 }
 
-function Result({ result, onRetry }: { result: Extract<Phase, { kind: 'done' }>['result']; onRetry: () => void }) {
+function Result({ result, onRetry }: { result: DoneResult; onRetry: () => void }) {
   const views = {
     completed: ['구매 완료', 'ok', '티켓 1장을 샀어요.'],
     cancelled: ['주문 취소', 'bad', '결제에 실패해 주문이 취소됐어요. 티켓은 다시 판매돼요.'],
@@ -223,12 +219,11 @@ function Result({ result, onRetry }: { result: Extract<Phase, { kind: 'done' }>[
     busy: ['주문이 몰리고 있어요', 'bad', '잠시 후 다시 줄을 서 주세요.'],
   } as const;
   const [title, tone, hint] = views[result];
-  const canRetry = result === 'noPass' || result === 'busy';
   return (
     <>
       <div className={`title ${tone}`}>{title}</div>
       <div className="hint">{hint}</div>
-      {canRetry && (
+      {canRetry(result) && (
         <button className="btn primary" style={{ marginTop: 12 }} onClick={onRetry}>다시 줄 서기</button>
       )}
     </>
